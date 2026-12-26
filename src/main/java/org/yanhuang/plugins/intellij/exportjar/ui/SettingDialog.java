@@ -288,7 +288,8 @@ public class SettingDialog extends DialogWrapper {
 	}
 
 	private Set<VirtualFile> getListFilesInBgt() {
-		return runInBgtWithReadLockAndWait(this::getListFiles, project);
+		final Set<VirtualFile> files = runInBgtWithReadLockAndWait(this::getListFiles, project);
+		return files != null ? files : Set.of();
 	}
 
 	private Set<VirtualFile> getListFiles() {

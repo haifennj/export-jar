@@ -8,10 +8,12 @@ import com.intellij.openapi.actionSystem.LangDataKeys;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.compiler.CompilerManager;
 import com.intellij.openapi.module.Module;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.progress.impl.BackgroundableProcessIndicator;
+import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.openapi.roots.ProjectRootManager;
@@ -23,9 +25,10 @@ import com.intellij.psi.JavaDirectoryService;
 import com.intellij.psi.PsiClass;
 import com.intellij.psi.PsiDirectory;
 import com.intellij.psi.PsiManager;
-import com.intellij.util.concurrency.AppExecutorUtil;
+import com.intellij.util.TimeoutUtil;
 import com.intellij.util.ui.EDT;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.org.objectweb.asm.Attribute;
 import org.jetbrains.org.objectweb.asm.ClassReader;
 import org.jetbrains.org.objectweb.asm.ClassVisitor;
@@ -75,17 +78,43 @@ public class CommonUtils {
      * @param parentVf root dir
      */
     public static void collectExportFilesNest(Project project, Set<VirtualFile> collected, VirtualFile parentVf) {
-        if (!parentVf.isDirectory() && isValidExport(project, parentVf)) {
-            collected.add(parentVf);
+        if (parentVf == null || !parentVf.isValid()) {
+            return;
         }
-        //try to use com.intellij.openapi.vfs.VfsUtilCore.visitChildrenRecursively
-        final VirtualFile[] children = parentVf.getChildren();
-        for (VirtualFile child : children) {
-            if (child.isDirectory()) {
-                collectExportFilesNest(project, collected, child);
-            } else if (isValidExport(project, child)) {
-                collected.add(child);
+        // resolve services once instead of per file (a selected module root may contain hundreds of thousands files)
+        final ProjectFileIndex projectFileIndex = ProjectRootManager.getInstance(project).getFileIndex();
+        final CompilerManager compilerManager = CompilerManager.getInstance(project);
+        final CompilerConfiguration compilerConfiguration = CompilerConfiguration.getInstance(project);
+        collectExportFilesNest(project, collected, parentVf, projectFileIndex, compilerManager, compilerConfiguration);
+    }
+
+    private static void collectExportFilesNest(Project project, Set<VirtualFile> collected, VirtualFile virtualFile,
+                                               ProjectFileIndex projectFileIndex, CompilerManager compilerManager,
+                                               CompilerConfiguration compilerConfiguration) {
+        ProgressManager.checkCanceled();
+        if (!virtualFile.isValid() || !virtualFile.isInLocalFileSystem()) {
+            return;
+        }
+        if (virtualFile.isDirectory()) {
+            // prune excluded directories and directories outside content roots (build outputs, generated files, etc.)
+            if (!projectFileIndex.isInContent(virtualFile) || projectFileIndex.isExcluded(virtualFile)) {
+                return;
             }
+            final VirtualFile[] children = virtualFile.getChildren();
+            for (VirtualFile child : children) {
+                if (child.isDirectory()) {
+                    // skip hidden directories such as .git/.idea: they never contain exportable source files
+                    if (child.getName().startsWith(".")) {
+                        continue;
+                    }
+                    collectExportFilesNest(project, collected, child, projectFileIndex, compilerManager,
+                            compilerConfiguration);
+                } else if (isValidExport(project, child, projectFileIndex, compilerManager, compilerConfiguration)) {
+                    collected.add(child);
+                }
+            }
+        } else if (isValidExport(project, virtualFile, projectFileIndex, compilerManager, compilerConfiguration)) {
+            collected.add(virtualFile);
         }
     }
 
@@ -170,25 +199,18 @@ public class CommonUtils {
      * @param virtualFile selected file
      * @return true can export, false can not export
      */
-    private static boolean isValidExport(Project project, VirtualFile virtualFile) {
-        PsiManager psiManager = PsiManager.getInstance(project);
-        CompilerConfiguration compilerConfiguration = CompilerConfiguration.getInstance(project);
-        ProjectFileIndex projectFileIndex = ProjectRootManager.getInstance(project).getFileIndex();
-        CompilerManager compilerManager = CompilerManager.getInstance(project);
-        return isValidExport(project, virtualFile, projectFileIndex, psiManager, compilerManager, compilerConfiguration);
-    }
-
-    private static boolean isValidExport(Project project, VirtualFile virtualFile, ProjectFileIndex projectFileIndex, PsiManager psiManager, CompilerManager compilerManager, CompilerConfiguration compilerConfiguration) {
-        if (projectFileIndex.isInSourceContent(virtualFile) && virtualFile.isInLocalFileSystem()) {
-            if (virtualFile.isDirectory()) {
-                PsiDirectory vfd = psiManager.findDirectory(virtualFile);
-                return vfd != null && JavaDirectoryService.getInstance().getPackage(vfd) != null;
-            } else {
-                return compilerManager.isCompilableFileType(virtualFile.getFileType()) ||
-                        compilerConfiguration.isCompilableResourceFile(project, virtualFile);
-            }
+    private static boolean isValidExport(Project project, VirtualFile virtualFile, ProjectFileIndex projectFileIndex,
+                                         CompilerManager compilerManager, CompilerConfiguration compilerConfiguration) {
+        if (!virtualFile.isInLocalFileSystem() || !projectFileIndex.isInSourceContent(virtualFile)) {
+            return false;
         }
-        return false;
+        if (virtualFile.isDirectory()) {
+            PsiManager psiManager = PsiManager.getInstance(project);
+            PsiDirectory vfd = psiManager.findDirectory(virtualFile);
+            return vfd != null && JavaDirectoryService.getInstance().getPackage(vfd) != null;
+        }
+        return compilerManager.isCompilableFileType(virtualFile.getFileType()) ||
+                compilerConfiguration.isCompilableResourceFile(project, virtualFile);
     }
 
     /**
@@ -293,28 +315,73 @@ public class CommonUtils {
 
     /**
      * Executes a task with read lock in background thread and waits for its completion.
-     * Must hold small lock when using this method.
-     * 
+     * <p>
+     * Never park the EDT on a {@code NonBlockingReadAction}: in dumb mode (indexing) or while documents are being
+     * committed the action cannot finish until the EDT keeps processing events, so blocking the EDT deadlocks the IDE
+     * UI. When called on EDT, run the task in a background thread and keep pumping events via a cancellable modal
+     * progress instead.
+     *
      * @param task callable task to execute
      * @param project current project
      * @param <T> return type of the task
-     * @return result of the task execution
+     * @return result of the task execution, or null if the progress was cancelled
      * @throws RuntimeException if any exception occurs during execution
      */
     public static <T> T runInBgtWithReadLockAndWait(Callable<? extends T> task, Project project) {
         try {
             if (EDT.isCurrentThreadEdt()) {
-                final var promise = ReadAction.nonBlocking(task)
-                        .inSmartMode(project)
-                        .withDocumentsCommitted(project)
-                        .submit(AppExecutorUtil.getAppExecutorService());
-                return promise.get();
+                return runInBgtWithReadLockAndWaitWithProgress(task, project);
             } else {
                 return ReadAction.compute(task::call);
             }
+        } catch (ProcessCanceledException e) {
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Nullable
+    private static <T> T runInBgtWithReadLockAndWaitWithProgress(Callable<? extends T> task, Project project) {
+        final Object[] result = new Object[1];
+        final Throwable[] error = new Throwable[1];
+        final boolean completed = ProgressManager.getInstance().runProcessWithProgressSynchronously(() -> {
+            final ProgressIndicator indicator = ProgressManager.getInstance().getProgressIndicator();
+            try {
+                if (indicator != null) {
+                    indicator.setIndeterminate(true);
+                }
+                // wait for smart mode off-EDT; the modal progress keeps the EDT responsive and cancellable
+                while (!project.isDisposed() && DumbService.isDumb(project)) {
+                    if (indicator != null) {
+                        indicator.setText("Waiting for indexing to finish...");
+                        indicator.checkCanceled();
+                    }
+                    TimeoutUtil.sleep(100);
+                }
+                if (project.isDisposed()) {
+                    return;
+                }
+                if (indicator != null) {
+                    indicator.setText("Collecting export files...");
+                    indicator.checkCanceled();
+                }
+                result[0] = ReadAction.compute(task::call);
+            } catch (ProcessCanceledException e) {
+                throw e;
+            } catch (Throwable e) {
+                error[0] = e;
+            }
+        }, Constants.actionName, true, project);
+        if (error[0] != null) {
+            throw new RuntimeException(error[0]);
+        }
+        if (!completed) {
+            return null;
+        }
+        @SuppressWarnings("unchecked")
+        final T value = (T) result[0];
+        return value;
     }
 
     /**
